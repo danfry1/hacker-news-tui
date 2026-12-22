@@ -15,13 +15,20 @@ git push origin vX.Y.Z
 
 The tag runs `.github/workflows/release.yml`:
 
+- `verify-crate` checks the tag matches `Cargo.toml` and is on `main`, then
+  compiles the package. Nothing else starts until it passes.
 - `create-release` and `upload` build every target and attach the archives and
-  their `.sha256` files to a GitHub Release.
+  their `.sha256` files to a draft GitHub Release.
+- `publish-release` signs build provenance for the archives, then publishes the
+  draft.
 - `publish-crate` publishes to crates.io through Trusted Publishing (OIDC; no
   stored token).
 - `scoop-bump` updates `danfry1/scoop-bucket` with the GitHub App token.
 - `homebrew-formula` opens the Homebrew tap pull request (below).
-- `attest` signs build provenance for the release assets.
+
+Releases are immutable: once published, the tag and its files cannot change. Fix
+a bad release with a new patch version. If a run fails before `publish-release`,
+the release is still a draft and the run can be repeated.
 
 ## Publish the Homebrew bottles
 
@@ -47,7 +54,7 @@ publish.
 
 ## Check the release
 
-- The workflow run is green, including `attest` (signed build provenance for
+- The workflow run is green, including `publish-release` (signed build provenance for
   every release asset): `gh attestation verify <file> --repo danfry1/hacker-news-tui`.
 - `brew update && brew upgrade hacker-news-tui` pours a bottle (`brew info hacker-news-tui` shows the
   new version).

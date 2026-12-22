@@ -1,12 +1,14 @@
 name: Release
 
 # Publish a full release when a version tag is pushed, e.g. `git tag v0.1.2 && git push --tags`.
-# A tag push runs five jobs end to end:
-#   create-release  -> publish the GitHub Release
-#   upload          -> build and attach the per-target binaries + checksums
-#   publish-crate   -> `cargo publish` to crates.io (OIDC Trusted Publishing — no stored token)
-#   homebrew-bump   -> bump the formula in danfry1/homebrew-tap from the release checksums
-#   scoop-bump      -> bump the manifest in danfry1/scoop-bucket from the Windows checksum
+# A tag push runs these jobs in order:
+#   verify-crate      -> check the tag, and compile the package that will be published
+#   create-release    -> create the GitHub Release as a draft
+#   upload            -> build and attach the per-target binaries + checksums
+#   publish-release   -> attest the binaries, then publish the draft
+#   publish-crate     -> `cargo publish` to crates.io (OIDC Trusted Publishing — no stored token)
+#   homebrew-formula  -> open the formula pull request on danfry1/homebrew-tap
+#   scoop-bump        -> bump the manifest in danfry1/scoop-bucket from the Windows checksum
 #
 # No long-lived tokens are stored. crates.io uses OIDC; the cross-repo pushes to the
 # tap and the Scoop bucket use a GitHub App that mints a short-lived, scoped token at run time.
@@ -36,10 +38,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Create the GitHub Release once, up front, so the matrix uploads have a
-  # release to attach to (the upload action does not create one itself).
-  create-release:
+  # Everything else waits for this job. It compiles the exact package that will go
+  # to crates.io, with a read-only token, so the publishing job never has to run
+  # dependency code next to its credentials.
+  verify-crate:
+    name: Verify the tag and the crate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, to check the tagged commit is on main.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - name: Check the tag matches Cargo.toml and is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo pkgid | sed -E 's/.*[#@]//')
+          test "v${version}" = "$TAG" || { echo "::error::Cargo.toml version ${version} does not match tag ${TAG}"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::Tag ${TAG} is not on main"; exit 1; }
+      - run: cargo package --locked
+
+  # Create the GitHub Release once, up front, so the matrix uploads have a
+  # release to attach to (the upload action does not create one itself). It stays a
+  # draft until publish-release: with immutable releases on, nothing can be added
+  # to a release once it is public.
+  create-release:
+    needs: verify-crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write # create the release
     steps:
@@ -48,12 +80,14 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/create-gh-release-action@eba8ea96c86cca8a37f1b56e94b4d13301fba651 # v1
         with:
+          draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
   upload:
     name: ${{ matrix.target }}
     needs: create-release
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
       contents: write # upload release assets
     strategy:
@@ -90,13 +124,56 @@ jobs:
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  # Runs once every asset is on the draft, in the same run that built them: signs
+  # build provenance for the files, then makes the release public. A release that
+  # cannot be attested stays a draft.
+  # Verify a download with: gh attestation verify <file> --repo "$GITHUB_REPOSITORY"
+  publish-release:
+    name: Attest and publish the release
+    needs: upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # read the draft's assets and publish it
+      id-token: write # sign the attestation (Sigstore)
+      attestations: write # store the attestation
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
+          # Only attest files that match the checksum files published with the release
+          # (catches a corrupted or partly replaced asset).
+          for f in *.sha256; do sha256sum -c "$f"; done
+          rm -f -- *.sha256 checksums.txt SHA256SUMS
+          sha256sum -- $(ls | grep -vx SHA256SUMS) > "$RUNNER_TEMP/subjects.txt"
+          test -s "$RUNNER_TEMP/subjects.txt"
+          cat "$RUNNER_TEMP/subjects.txt"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/subjects.txt
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
   # Publish the crate to crates.io via OIDC Trusted Publishing: the auth action
   # exchanges the job's OIDC identity for a short-lived, crate-scoped token, so
   # no long-lived registry secret is stored. Uses the committed Cargo.lock for a
   # reproducible, fully-locked publish.
   publish-crate:
     name: Publish to crates.io
+    needs: publish-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write # mint the short-lived crates.io token via OIDC
@@ -109,7 +186,7 @@ jobs:
           toolchain: stable
       - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
         id: auth
-      - run: cargo publish --locked
+      - run: cargo publish --locked --no-verify # verify-crate compiled this package; nothing compiles here
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
@@ -119,7 +196,7 @@ jobs:
   # push and the pull request use a short-lived App token scoped to the tap.
   homebrew-formula:
     name: Open Homebrew formula PR
-    needs: upload
+    needs: publish-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -133,6 +210,8 @@ jobs:
           private-key: ${{ secrets.TAP_BUMP_APP_PRIVATE_KEY }}
           owner: danfry1
           repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Check out the tap
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -207,8 +286,9 @@ jobs:
   # zip's sha256 read straight from this release's `.sha256` asset.
   scoop-bump:
     name: Bump Scoop manifest
-    needs: upload
+    needs: publish-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read # read this release's assets; the bucket push uses the App token
     steps:
@@ -220,6 +300,7 @@ jobs:
           private-key: ${{ secrets.TAP_BUMP_APP_PRIVATE_KEY }}
           owner: danfry1
           repositories: scoop-bucket
+          permission-contents: write
 
       - name: Check out the bucket
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -272,38 +353,3 @@ jobs:
           git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
           git commit -am "Update hacker-news-tui to ${TAG#v}"
           git push
-
-  # Runs after every asset is on the release, in the same run that built them, and
-  # signs build provenance for the published files. Kept separate from the build and
-  # tap/bucket jobs so a problem here cannot fail or block an otherwise good release.
-  # Verify a download with: gh attestation verify <file> --repo "$GITHUB_REPOSITORY"
-  attest:
-    name: Attest build provenance
-    needs: upload
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read # download the release assets
-      id-token: write # sign the attestation (Sigstore)
-      attestations: write # store the attestation
-    steps:
-      - name: Download release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir assets
-          cd assets
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
-          # Only attest files that match the checksum files published with the release
-          # (catches a corrupted or partly replaced asset).
-          for f in *.sha256; do sha256sum -c "$f"; done
-          rm -f -- *.sha256 checksums.txt SHA256SUMS
-          sha256sum -- $(ls | grep -vx SHA256SUMS) > "$RUNNER_TEMP/subjects.txt"
-          test -s "$RUNNER_TEMP/subjects.txt"
-          cat "$RUNNER_TEMP/subjects.txt"
-
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-checksums: ${{ runner.temp }}/subjects.txt
